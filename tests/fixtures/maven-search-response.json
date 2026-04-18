@@ -1,0 +1,33 @@
+{
+  "responseHeader": {
+    "status": 0,
+    "QTime": 5,
+    "params": {
+      "q": "g:com.example AND a:some-lib",
+      "core": "",
+      "indent": "off",
+      "fl": "id,g,a,latestVersion,p,ec,timestamp,tags",
+      "start": "",
+      "sort": "score desc,timestamp desc,g asc,a asc",
+      "rows": "1",
+      "wt": "json",
+      "version": "2.2"
+    }
+  },
+  "response": {
+    "numFound": 1,
+    "start": 0,
+    "docs": [
+      {
+        "id": "com.example:some-lib",
+        "g": "com.example",
+        "a": "some-lib",
+        "latestVersion": "2.4.0",
+        "p": "jar",
+        "timestamp": 1712345678000,
+        "ec": ["-sources.jar", "-javadoc.jar", ".jar", ".pom"],
+        "tags": ["example", "library"]
+      }
+    ]
+  }
+}
