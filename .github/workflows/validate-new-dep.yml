@@ -1,0 +1,256 @@
+name: Validate New Dependency (Parent POM)
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  validate-new-dep:
+    name: Re-scan and validate new dependencies
+    runs-on: ubuntu-latest
+    # Only run when the dependency-approval label is present
+    if: >
+      contains(github.event.pull_request.labels.*.name, 'dependency-approval')
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout PR branch
+      # -----------------------------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # -----------------------------------------------------------------------
+      # 2. Set up Java + Maven cache
+      # -----------------------------------------------------------------------
+      - name: Set up Java 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Cache Maven local repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      # -----------------------------------------------------------------------
+      # 3. Parse added <dependency> entries from the diff
+      # -----------------------------------------------------------------------
+      - name: Parse new dependencies from diff
+        id: parse-deps
+        run: |
+          set -euo pipefail
+
+          DIFF_OUTPUT=$(git diff HEAD~1 -- pom.xml || true)
+          NEW_DEPS_JSON="[]"
+
+          if [[ -n "${DIFF_OUTPUT}" ]]; then
+            # Extract lines that add <dependency> blocks by looking at added lines
+            # We look for added groupId/artifactId/version triplets
+
+            TMP_DEPS=$(mktemp)
+            echo '[]' > "${TMP_DEPS}"
+
+            # Parse added <groupId>, <artifactId>, <version> from diff context
+            # Strategy: extract full added <dependency>...</dependency> blocks
+            python3 - <<'PYEOF' > /tmp/new-deps-raw.json
+          import re
+          import json
+          import subprocess
+
+          diff = subprocess.check_output(['git', 'diff', 'HEAD~1', '--', 'pom.xml']).decode('utf-8')
+
+          # Collect lines that are additions (+) but not metadata (+++)
+          added_lines = []
+          for line in diff.splitlines():
+              if line.startswith('+') and not line.startswith('+++'):
+                  added_lines.append(line[1:])
+
+          added_text = '\n'.join(added_lines)
+
+          # Find dependency blocks in added text
+          dep_pattern = re.compile(
+              r'<dependency>\s*'
+              r'<groupId>([^<]+)</groupId>\s*'
+              r'<artifactId>([^<]+)</artifactId>\s*'
+              r'(?:<version>([^<]+)</version>\s*)?'
+              r'(?:<scope>([^<]+)</scope>\s*)?',
+              re.DOTALL
+          )
+
+          deps = []
+          for m in dep_pattern.finditer(added_text):
+              deps.append({
+                  'groupId': m.group(1).strip(),
+                  'artifactId': m.group(2).strip(),
+                  'version': (m.group(3) or 'managed').strip(),
+                  'scope': (m.group(4) or 'compile').strip(),
+              })
+
+          print(json.dumps(deps, indent=2))
+          PYEOF
+
+            echo "Discovered new dependencies:"
+            cat /tmp/new-deps-raw.json
+          else
+            echo '[]' > /tmp/new-deps-raw.json
+            echo "No changes to pom.xml detected."
+          fi
+
+          DEP_COUNT=$(jq 'length' /tmp/new-deps-raw.json)
+          echo "dep-count=${DEP_COUNT}" >> "${GITHUB_OUTPUT}"
+          echo "deps-file=/tmp/new-deps-raw.json" >> "${GITHUB_OUTPUT}"
+
+      # -----------------------------------------------------------------------
+      # 4. Scan each new dependency with scan-dependency.sh
+      # -----------------------------------------------------------------------
+      - name: Scan new dependencies
+        id: scan
+        if: ${{ fromJson(steps.parse-deps.outputs.dep-count) > 0 }}
+        run: |
+          set -euo pipefail
+          SCRIPTS_DIR="${GITHUB_WORKSPACE}/scripts"
+          SCAN_DIR="/tmp/scan-results"
+          mkdir -p "${SCAN_DIR}"
+
+          HAS_CRITICAL=false
+
+          while IFS= read -r dep_json; do
+            GROUP_ID=$(echo "${dep_json}" | jq -r '.groupId')
+            ARTIFACT_ID=$(echo "${dep_json}" | jq -r '.artifactId')
+            VERSION=$(echo "${dep_json}" | jq -r '.version')
+
+            if [[ "${VERSION}" == "managed" ]]; then
+              echo "Skipping ${GROUP_ID}:${ARTIFACT_ID} — version is managed by parent POM"
+              continue
+            fi
+
+            SAFE_NAME="${GROUP_ID}__${ARTIFACT_ID}__${VERSION}"
+            SCAN_FILE="${SCAN_DIR}/${SAFE_NAME}.json"
+
+            echo "Scanning ${GROUP_ID}:${ARTIFACT_ID}:${VERSION} ..."
+            bash "${SCRIPTS_DIR}/scan-dependency.sh" \
+              "${GROUP_ID}" "${ARTIFACT_ID}" "${VERSION}" \
+              > "${SCAN_FILE}" || echo '{}' > "${SCAN_FILE}"
+
+            # Check for CRITICAL vulnerabilities
+            CRITICAL=$(jq '[.vulnerabilities[]? | select(.severity == "CRITICAL")] | length' \
+              "${SCAN_FILE}" 2>/dev/null || echo 0)
+            if [[ "${CRITICAL}" -gt 0 ]]; then
+              HAS_CRITICAL=true
+              echo "CRITICAL vulnerability found in ${GROUP_ID}:${ARTIFACT_ID}:${VERSION}"
+            fi
+          done < <(jq -c '.[]' "${{ steps.parse-deps.outputs.deps-file }}")
+
+          echo "has-critical=${HAS_CRITICAL}" >> "${GITHUB_OUTPUT}"
+          echo "scan-dir=${SCAN_DIR}" >> "${GITHUB_OUTPUT}"
+
+      # -----------------------------------------------------------------------
+      # 5. Run mvn validate to ensure POM is well-formed
+      # -----------------------------------------------------------------------
+      - name: Validate POM (mvn validate)
+        run: |
+          mvn validate --batch-mode -q
+          echo "POM validation passed."
+
+      # -----------------------------------------------------------------------
+      # 6. Post scan results as PR comment
+      # -----------------------------------------------------------------------
+      - name: Post scan results comment
+        uses: actions/github-script@v7
+        env:
+          DEPS_FILE: ${{ steps.parse-deps.outputs.deps-file }}
+          SCAN_DIR: ${{ steps.scan.outputs.scan-dir }}
+          DEP_COUNT: ${{ steps.parse-deps.outputs.dep-count }}
+          HAS_CRITICAL: ${{ steps.scan.outputs.has-critical }}
+        with:
+          github-token: ${{ secrets.GOVERNANCE_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const depCount = parseInt(process.env.DEP_COUNT || '0');
+            const hasCritical = process.env.HAS_CRITICAL === 'true';
+            const scanDir = process.env.SCAN_DIR || '';
+            const depsFile = process.env.DEPS_FILE || '';
+
+            let body = '## Dependency Governance: Validation Scan Results\n\n';
+            body += `**POM validation:** ✅ Well-formed XML\n`;
+            body += `**Dependencies scanned:** ${depCount}\n\n`;
+
+            if (depCount === 0) {
+              body += '_No new dependencies with explicit versions found in this diff._\n';
+            } else {
+              // Read scan results if available
+              if (fs.existsSync(scanDir)) {
+                const scanFiles = fs.readdirSync(scanDir).filter(f => f.endsWith('.json'));
+                for (const file of scanFiles) {
+                  try {
+                    const scan = JSON.parse(fs.readFileSync(path.join(scanDir, file), 'utf8'));
+                    if (!scan.groupId) continue;
+
+                    const isLatest = scan.isLatest ? '✅ Yes' : `❌ No (latest: ${scan.latestVersion || 'unknown'})`;
+                    const vulns = scan.vulnerabilities || [];
+                    const criticalCount = vulns.filter(v => v.severity === 'CRITICAL').length;
+                    const highCount = vulns.filter(v => v.severity === 'HIGH').length;
+                    const vulnSummary = vulns.length === 0
+                      ? '✅ None found'
+                      : `${criticalCount > 0 ? `🚨 ${criticalCount} CRITICAL` : ''}${highCount > 0 ? ` ⚠️ ${highCount} HIGH` : ''} (${vulns.length} total)`.trim();
+
+                    body += `### \`${scan.groupId}:${scan.artifactId}:${scan.version}\`\n\n`;
+                    body += `| Field | Value |\n|---|---|\n`;
+                    body += `| Requested version | ${scan.version} |\n`;
+                    body += `| Latest version | ${scan.latestVersion || 'unknown'} |\n`;
+                    body += `| Is latest? | ${isLatest} |\n`;
+                    body += `| License | ${scan.license || 'unknown'} |\n`;
+                    body += `| Vulnerabilities | ${vulnSummary} |\n`;
+                    body += `| OSS Index | [link](${scan.ossIndexUrl || '#'}) |\n\n`;
+
+                    if (vulns.length > 0) {
+                      body += `<details>\n<summary>Vulnerability Details</summary>\n\n`;
+                      for (const v of vulns) {
+                        body += `- **${v.id}** (${v.severity}): ${v.summary}. Fixed in: ${v.fixedIn || 'unknown'}.\n`;
+                      }
+                      body += `\n</details>\n\n`;
+                    }
+                  } catch (e) {
+                    // skip malformed scan file
+                  }
+                }
+              }
+
+              if (hasCritical) {
+                body += `\n---\n\n🚨 **CRITICAL vulnerabilities detected.** This check will fail. Please address critical vulnerabilities before this PR can be merged.\n`;
+              } else {
+                body += `\n---\n\n✅ No critical vulnerabilities detected. This PR still requires manual tech lead approval to merge.\n`;
+              }
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+      # -----------------------------------------------------------------------
+      # 7. Fail check if CRITICAL vulnerability found; otherwise succeed
+      # -----------------------------------------------------------------------
+      - name: Gate on CRITICAL vulnerabilities
+        run: |
+          HAS_CRITICAL="${{ steps.scan.outputs.has-critical }}"
+          if [[ "${HAS_CRITICAL}" == "true" ]]; then
+            echo "::error::CRITICAL vulnerability detected in one or more new dependencies. Merge is blocked."
+            exit 1
+          fi
+          echo "All scanned dependencies cleared for manual review."

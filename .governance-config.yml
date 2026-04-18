@@ -1,0 +1,7 @@
+approvalPolicy: manual
+autoMerge: false
+requiredApprovals: 1
+childRepos:
+  - service-a
+  - service-b
+  - shared-lib-x

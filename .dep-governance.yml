@@ -1,0 +1,15 @@
+parentPom:
+  org: my-org
+  repo: org-parent-pom
+  branch: main
+reviewers:
+  - tech-lead-1
+  - tech-lead-2
+transitiveDeps:
+  flag: true
+  block: false
+vulnerabilities:
+  blockOnCritical: true
+  blockOnHigh: false
+scanning:
+  provider: ossindex

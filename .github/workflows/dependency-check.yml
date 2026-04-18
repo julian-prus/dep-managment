@@ -1,0 +1,106 @@
+name: Dependency Governance Check
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  dependency-check:
+    name: Check for unapproved dependencies
+    runs-on: ubuntu-latest
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout PR branch
+      # -----------------------------------------------------------------------
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # -----------------------------------------------------------------------
+      # 2. Checkout base branch into a separate directory
+      # -----------------------------------------------------------------------
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: base-checkout
+          fetch-depth: 0
+
+      # -----------------------------------------------------------------------
+      # 3. Set up Java 11 + Maven cache
+      # -----------------------------------------------------------------------
+      - name: Set up Java 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Cache Maven local repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      # -----------------------------------------------------------------------
+      # 4. Generate dependency tree for PR branch
+      # -----------------------------------------------------------------------
+      - name: Generate dependency tree (PR branch)
+        run: |
+          mvn dependency:tree \
+            -DoutputType=text \
+            -DoutputFile=/tmp/dep-tree-pr.txt \
+            -q \
+            --batch-mode \
+            -f pom.xml || true
+          # Ensure file exists even if mvn fails (e.g. new project with no deps yet)
+          touch /tmp/dep-tree-pr.txt
+
+      # -----------------------------------------------------------------------
+      # 5. Generate dependency tree for base branch
+      # -----------------------------------------------------------------------
+      - name: Generate dependency tree (base branch)
+        run: |
+          mvn dependency:tree \
+            -DoutputType=text \
+            -DoutputFile=/tmp/dep-tree-base.txt \
+            -q \
+            --batch-mode \
+            -f base-checkout/pom.xml || true
+          touch /tmp/dep-tree-base.txt
+
+      # -----------------------------------------------------------------------
+      # 6. Copy dep tree files to expected runner temp locations
+      # -----------------------------------------------------------------------
+      - name: Stage dep tree files for action
+        run: |
+          cp /tmp/dep-tree-pr.txt   "${RUNNER_TEMP}/dep-tree-pr.txt"
+          cp /tmp/dep-tree-base.txt "${RUNNER_TEMP}/dep-tree-base.txt"
+          # Also copy base checkout to runner temp so action can find it
+          cp -r base-checkout "${RUNNER_TEMP}/base-checkout"
+
+      # -----------------------------------------------------------------------
+      # 7. Run the dep-governance composite action
+      # -----------------------------------------------------------------------
+      - name: Run dependency governance check
+        uses: ./.dep-governance-action
+        with:
+          child-org: ${{ github.repository_owner }}
+          child-repo: ${{ github.event.repository.name }}
+          child-pr-number: ${{ github.event.pull_request.number }}
+          author: ${{ github.event.pull_request.user.login }}
+          parent-org: my-org
+          parent-repo: org-parent-pom
+          reviewers-csv: tech-lead-1,tech-lead-2
+          governance-token: ${{ secrets.GOVERNANCE_GITHUB_TOKEN }}

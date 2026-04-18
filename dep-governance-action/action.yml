@@ -1,0 +1,273 @@
+name: 'Dependency Governance Check'
+description: >
+  Composite action that orchestrates the full dependency governance pipeline:
+  extract, diff, scan, report, and create a parent POM PR when unapproved
+  dependencies are detected in a child repo PR.
+
+inputs:
+  child-org:
+    description: 'GitHub org of the child repository'
+    required: true
+  child-repo:
+    description: 'Name of the child repository'
+    required: true
+  child-pr-number:
+    description: 'Pull request number on the child repository'
+    required: true
+  author:
+    description: 'GitHub username of the PR author'
+    required: true
+  parent-org:
+    description: 'GitHub org of the parent POM repository'
+    required: true
+  parent-repo:
+    description: 'Name of the parent POM repository'
+    required: true
+  reviewers-csv:
+    description: 'Comma-separated list of GitHub usernames to assign as reviewers on the parent POM PR'
+    required: false
+    default: ''
+  governance-token:
+    description: 'GitHub PAT or App token with repo access to parent POM repository'
+    required: true
+
+outputs:
+  pr-url:
+    description: 'URL of the parent POM PR created, or empty if no unapproved deps found'
+    value: ${{ steps.create-pr.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+
+    # -----------------------------------------------------------------------
+    # Step 1: Extract dependencies from the PR branch
+    # -----------------------------------------------------------------------
+    - name: Extract deps from PR branch
+      id: extract-pr
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+        OUTPUT_FILE="${RUNNER_TEMP}/deps-pr.txt"
+        DEP_TREE_FILE="${RUNNER_TEMP}/dep-tree-pr.txt"
+
+        echo "::group::Extract deps (PR branch)"
+        bash "${SCRIPTS_DIR}/extract-deps.sh" \
+          "${GITHUB_WORKSPACE}" \
+          "${OUTPUT_FILE}" \
+          "${DEP_TREE_FILE}"
+        echo "::endgroup::"
+
+        echo "pr-deps-file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+    # -----------------------------------------------------------------------
+    # Step 2: Extract dependencies from the base branch
+    # -----------------------------------------------------------------------
+    - name: Extract deps from base branch
+      id: extract-base
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+        OUTPUT_FILE="${RUNNER_TEMP}/deps-base.txt"
+        DEP_TREE_FILE="${RUNNER_TEMP}/dep-tree-base.txt"
+        BASE_WORKSPACE="${RUNNER_TEMP}/base-checkout"
+
+        echo "::group::Extract deps (base branch)"
+        bash "${SCRIPTS_DIR}/extract-deps.sh" \
+          "${BASE_WORKSPACE}" \
+          "${OUTPUT_FILE}" \
+          "${DEP_TREE_FILE}"
+        echo "::endgroup::"
+
+        echo "base-deps-file=${OUTPUT_FILE}" >> "${GITHUB_OUTPUT}"
+
+    # -----------------------------------------------------------------------
+    # Step 3: Diff deps to find unapproved dependencies
+    # -----------------------------------------------------------------------
+    - name: Diff dependencies
+      id: diff
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+        PR_DEPS="${{ steps.extract-pr.outputs.pr-deps-file }}"
+        BASE_DEPS="${{ steps.extract-base.outputs.base-deps-file }}"
+        PARENT_POM="${RUNNER_TEMP}/base-checkout/pom.xml"
+        OUTPUT_JSON="${RUNNER_TEMP}/new-unapproved-deps.json"
+
+        # Fall back to workspace parent pom if base checkout pom not found
+        if [[ ! -f "${PARENT_POM}" ]]; then
+          PARENT_POM="${GITHUB_WORKSPACE}/pom.xml"
+        fi
+
+        echo "::group::Diff dependencies"
+        bash "${SCRIPTS_DIR}/diff-deps.sh" \
+          "${PR_DEPS}" \
+          "${BASE_DEPS}" \
+          "${PARENT_POM}" \
+          "${OUTPUT_JSON}"
+        echo "::endgroup::"
+
+        UNAPPROVED_COUNT=0
+        if [[ -f "${OUTPUT_JSON}" ]]; then
+          UNAPPROVED_COUNT=$(jq 'length' "${OUTPUT_JSON}" 2>/dev/null || echo 0)
+        fi
+
+        echo "unapproved-count=${UNAPPROVED_COUNT}" >> "${GITHUB_OUTPUT}"
+        echo "unapproved-deps-file=${OUTPUT_JSON}" >> "${GITHUB_OUTPUT}"
+        echo "Found ${UNAPPROVED_COUNT} unapproved dependency/dependencies."
+
+    # -----------------------------------------------------------------------
+    # Step 4a (unapproved found): Scan each unapproved dependency
+    # -----------------------------------------------------------------------
+    - name: Scan unapproved dependencies
+      id: scan
+      if: ${{ fromJson(steps.diff.outputs.unapproved-count) > 0 }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+        UNAPPROVED_DEPS_FILE="${{ steps.diff.outputs.unapproved-deps-file }}"
+        SCAN_OUTPUT_DIR="${RUNNER_TEMP}/scan-results"
+        mkdir -p "${SCAN_OUTPUT_DIR}"
+
+        echo "::group::Scanning unapproved dependencies"
+        while IFS= read -r dep_json; do
+          GROUP_ID=$(echo "${dep_json}" | jq -r '.groupId')
+          ARTIFACT_ID=$(echo "${dep_json}" | jq -r '.artifactId')
+          VERSION=$(echo "${dep_json}" | jq -r '.version')
+          SAFE_NAME="${GROUP_ID}__${ARTIFACT_ID}__${VERSION}"
+          SCAN_FILE="${SCAN_OUTPUT_DIR}/${SAFE_NAME}.json"
+
+          echo "Scanning ${GROUP_ID}:${ARTIFACT_ID}:${VERSION} ..."
+          bash "${SCRIPTS_DIR}/scan-dependency.sh" \
+            "${GROUP_ID}" "${ARTIFACT_ID}" "${VERSION}" \
+            > "${SCAN_FILE}" || true
+        done < <(jq -c '.[]' "${UNAPPROVED_DEPS_FILE}")
+        echo "::endgroup::"
+
+        echo "scan-results-dir=${SCAN_OUTPUT_DIR}" >> "${GITHUB_OUTPUT}"
+
+    # -----------------------------------------------------------------------
+    # Step 4b (unapproved found): Generate report markdown
+    # -----------------------------------------------------------------------
+    - name: Generate dependency report
+      id: report
+      if: ${{ fromJson(steps.diff.outputs.unapproved-count) > 0 }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+        SCAN_DIR="${{ steps.scan.outputs.scan-results-dir }}"
+        REPORT_FILE="${RUNNER_TEMP}/dep-report.md"
+
+        # Merge all scan result JSONs into array
+        COMBINED_JSON="${RUNNER_TEMP}/combined-scan.json"
+        jq -s '.' "${SCAN_DIR}"/*.json > "${COMBINED_JSON}" 2>/dev/null || echo '[]' > "${COMBINED_JSON}"
+
+        echo "::group::Generating report"
+        bash "${SCRIPTS_DIR}/generate-report.sh" \
+          "${COMBINED_JSON}" \
+          "${{ inputs.child-org }}" \
+          "${{ inputs.child-repo }}" \
+          "${{ inputs.child-pr-number }}" \
+          "${{ inputs.author }}" \
+          > "${REPORT_FILE}"
+        echo "::endgroup::"
+
+        echo "report-file=${REPORT_FILE}" >> "${GITHUB_OUTPUT}"
+
+    # -----------------------------------------------------------------------
+    # Step 4c (unapproved found): Create parent POM PR
+    # -----------------------------------------------------------------------
+    - name: Create parent POM PR
+      id: create-pr
+      if: ${{ fromJson(steps.diff.outputs.unapproved-count) > 0 }}
+      shell: bash
+      env:
+        GOVERNANCE_GITHUB_TOKEN: ${{ inputs.governance-token }}
+      run: |
+        set -euo pipefail
+        SCRIPTS_DIR="${GITHUB_ACTION_PATH}/../scripts"
+
+        echo "::group::Creating parent POM PR"
+        PR_URL=$(bash "${SCRIPTS_DIR}/create-parent-pr.sh" \
+          "${{ steps.diff.outputs.unapproved-deps-file }}" \
+          "${{ steps.report.outputs.report-file }}" \
+          "${{ inputs.child-org }}" \
+          "${{ inputs.child-repo }}" \
+          "${{ inputs.child-pr-number }}" \
+          "${{ inputs.parent-org }}" \
+          "${{ inputs.parent-repo }}" \
+          "${{ inputs.reviewers-csv }}" \
+          | tail -1)
+        echo "::endgroup::"
+
+        echo "pr-url=${PR_URL}" >> "${GITHUB_OUTPUT}"
+        echo "Parent POM PR created: ${PR_URL}"
+
+    # -----------------------------------------------------------------------
+    # Step 5a (unapproved found): Set commit status to pending
+    # -----------------------------------------------------------------------
+    - name: Set commit status — pending
+      if: ${{ fromJson(steps.diff.outputs.unapproved-count) > 0 }}
+      uses: actions/github-script@v7
+      env:
+        PR_URL: ${{ steps.create-pr.outputs.pr-url }}
+      with:
+        github-token: ${{ inputs.governance-token }}
+        script: |
+          const { owner, repo } = context.repo;
+          const sha = context.payload.pull_request.head.sha;
+          const prUrl = process.env.PR_URL || '';
+
+          await github.rest.repos.createCommitStatus({
+            owner,
+            repo,
+            sha,
+            state: 'pending',
+            target_url: prUrl,
+            description: 'Awaiting dependency approval in parent POM',
+            context: 'dep-governance/approval'
+          });
+
+          const body = prUrl
+            ? `## Dependency Governance: Approval Required\n\nUnapproved dependencies were detected in this PR. A dependency approval PR has been created on the parent POM repository.\n\n**Parent POM PR:** ${prUrl}\n\nThis PR is **blocked** until the parent POM PR is merged. The commit status will be updated automatically once approved.`
+            : `## Dependency Governance: Approval Required\n\nUnapproved dependencies were detected in this PR. A dependency approval PR is being created on the parent POM repository.\n\nThis PR is **blocked** until the parent POM PR is merged.`;
+
+          await github.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: context.payload.pull_request.number,
+            body
+          });
+
+    # -----------------------------------------------------------------------
+    # Step 5b (no unapproved deps): Set commit status to success
+    # -----------------------------------------------------------------------
+    - name: Set commit status — success
+      if: ${{ fromJson(steps.diff.outputs.unapproved-count) == 0 }}
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.governance-token }}
+        script: |
+          const { owner, repo } = context.repo;
+          const sha = context.payload.pull_request.head.sha;
+
+          await github.rest.repos.createCommitStatus({
+            owner,
+            repo,
+            sha,
+            state: 'success',
+            description: 'All dependencies are approved',
+            context: 'dep-governance/approval'
+          });
+
+          await github.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: context.payload.pull_request.number,
+            body: '## Dependency Governance: All Clear\n\nNo unapproved dependencies detected in this PR. All resolved dependencies are present in the parent POM registry.'
+          });

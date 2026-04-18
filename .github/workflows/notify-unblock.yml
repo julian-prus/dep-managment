@@ -1,0 +1,151 @@
+name: Notify and Unblock Child PRs on Merge
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  notify-unblock:
+    name: Unblock child PR after dependency approval merge
+    runs-on: ubuntu-latest
+    env:
+      GOVERNANCE_GITHUB_TOKEN: ${{ secrets.GOVERNANCE_GITHUB_TOKEN }}
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout to access merge commit info
+      # -----------------------------------------------------------------------
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # -----------------------------------------------------------------------
+      # 2. Parse merge commit for child repo / PR number
+      # -----------------------------------------------------------------------
+      - name: Parse merge commit for dependency-approval metadata
+        id: parse
+        run: |
+          set -euo pipefail
+
+          # Get the merge commit message and branch info from the push event
+          COMMIT_MSG=$(git log -1 --format="%s %b" HEAD)
+          echo "Commit message: ${COMMIT_MSG}"
+
+          # Pattern: deps/add-<child-repo>-pr-<number>-<timestamp>
+          # We look for this pattern in the commit message (create-parent-pr.sh encodes it
+          # in the PR title/body and also in the branch name which appears in the merge msg)
+          CHILD_REPO=""
+          CHILD_PR_NUMBER=""
+          PARENT_PR_NUMBER=""
+
+          # Try to extract from branch name pattern in merge commit message
+          if [[ "${COMMIT_MSG}" =~ deps/add-([^-]+(?:-[^-]+)*)-pr-([0-9]+)- ]]; then
+            CHILD_REPO="${BASH_REMATCH[1]}"
+            CHILD_PR_NUMBER="${BASH_REMATCH[2]}"
+            echo "Extracted from branch pattern — child-repo: ${CHILD_REPO}, child-pr: ${CHILD_PR_NUMBER}"
+          fi
+
+          # Also try to extract parent PR number from "Merge pull request #NNN" format
+          if [[ "${COMMIT_MSG}" =~ Merge\ pull\ request\ #([0-9]+) ]]; then
+            PARENT_PR_NUMBER="${BASH_REMATCH[1]}"
+          fi
+
+          echo "child-repo=${CHILD_REPO}" >> "${GITHUB_OUTPUT}"
+          echo "child-pr-number=${CHILD_PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "parent-pr-number=${PARENT_PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+
+          if [[ -z "${CHILD_REPO}" ]] || [[ -z "${CHILD_PR_NUMBER}" ]]; then
+            echo "is-dep-approval=false" >> "${GITHUB_OUTPUT}"
+            echo "This push does not appear to be a dependency-approval merge. Skipping."
+          else
+            echo "is-dep-approval=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # -----------------------------------------------------------------------
+      # 3. Update child PR commit status and post unblock comment
+      # -----------------------------------------------------------------------
+      - name: Unblock child PR
+        if: ${{ steps.parse.outputs.is-dep-approval == 'true' }}
+        uses: actions/github-script@v7
+        env:
+          CHILD_REPO: ${{ steps.parse.outputs.child-repo }}
+          CHILD_PR_NUMBER: ${{ steps.parse.outputs.child-pr-number }}
+          PARENT_PR_NUMBER: ${{ steps.parse.outputs.parent-pr-number }}
+        with:
+          github-token: ${{ secrets.GOVERNANCE_GITHUB_TOKEN }}
+          script: |
+            const childRepo = process.env.CHILD_REPO;
+            const childPrNumber = parseInt(process.env.CHILD_PR_NUMBER);
+            const parentPrNumber = process.env.PARENT_PR_NUMBER;
+            const parentRepo = context.repo.repo;
+            const parentOwner = context.repo.owner;
+
+            // We need to determine the child org — assume same org as parent for now
+            // (configurable via .governance-config.yml in a more advanced setup)
+            const childOwner = parentOwner;
+
+            console.log(`Unblocking ${childOwner}/${childRepo} PR #${childPrNumber}`);
+
+            // Fetch the child PR to get the head SHA
+            let childPr;
+            try {
+              const response = await github.rest.pulls.get({
+                owner: childOwner,
+                repo: childRepo,
+                pull_number: childPrNumber
+              });
+              childPr = response.data;
+            } catch (err) {
+              console.error(`Could not fetch child PR ${childOwner}/${childRepo}#${childPrNumber}: ${err.message}`);
+              return;
+            }
+
+            const headSha = childPr.head.sha;
+            const parentPrRef = parentPrNumber
+              ? `${parentOwner}/${parentRepo}#${parentPrNumber}`
+              : `${parentOwner}/${parentRepo}`;
+            const parentPrUrl = parentPrNumber
+              ? `https://github.com/${parentOwner}/${parentRepo}/pull/${parentPrNumber}`
+              : `https://github.com/${parentOwner}/${parentRepo}`;
+
+            // Update commit status to success
+            try {
+              await github.rest.repos.createCommitStatus({
+                owner: childOwner,
+                repo: childRepo,
+                sha: headSha,
+                state: 'success',
+                target_url: parentPrUrl,
+                description: `Dependencies approved in ${parentPrRef}`,
+                context: 'dep-governance/approval'
+              });
+              console.log(`Updated commit status to 'success' on ${headSha}`);
+            } catch (err) {
+              console.error(`Failed to update commit status: ${err.message}`);
+            }
+
+            // Post unblock comment on child PR
+            try {
+              await github.rest.issues.createComment({
+                owner: childOwner,
+                repo: childRepo,
+                issue_number: childPrNumber,
+                body: `✅ Dependencies approved in ${parentPrRef}. This PR is now unblocked.\n\nThe dependency governance check has been updated to \`success\`. You may now merge this PR once all other checks pass.`
+              });
+              console.log(`Posted unblock comment on ${childOwner}/${childRepo}#${childPrNumber}`);
+            } catch (err) {
+              console.error(`Failed to post comment: ${err.message}`);
+            }
+
+      # -----------------------------------------------------------------------
+      # 4. Skip silently if not a dep-approval merge
+      # -----------------------------------------------------------------------
+      - name: Skip (not a dependency-approval merge)
+        if: ${{ steps.parse.outputs.is-dep-approval == 'false' }}
+        run: |
+          echo "This push is not a dependency-approval branch merge. Nothing to do."
